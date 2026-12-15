@@ -503,9 +503,151 @@ def buscar_clima(city, state):
         print("Erro clima:", str(e)[:120])
         return None
 
+
+
+# =============================
+# CONTEXTO v2 — feriado, ISP/rede, tipo de local, ciclo de salario
+# Tudo calculado local ou com cache no Redis — zero custo pro clique.
+# =============================
+
+# Feriados 2026: nacionais + estaduais (fixos + moveis calculados)
+FERIADOS_NACIONAIS_2026 = {
+    "01-01": "Confraternizacao Universal",
+    "02-16": "Carnaval (segunda)",
+    "02-17": "Carnaval (terca)",
+    "04-03": "Sexta-feira Santa",
+    "04-21": "Tiradentes",
+    "05-01": "Dia do Trabalho",
+    "06-04": "Corpus Christi",
+    "09-07": "Independencia do Brasil",
+    "10-12": "Nossa Senhora Aparecida",
+    "11-02": "Finados",
+    "11-15": "Proclamacao da Republica",
+    "11-20": "Consciencia Negra",
+    "12-25": "Natal",
+}
+FERIADOS_ESTADUAIS_2026 = {
+    "São Paulo":        {"07-09": "Revolucao Constitucionalista"},
+    "Rio de Janeiro":   {"04-23": "Sao Jorge"},
+    "Rio Grande do Sul":{"09-20": "Revolucao Farroupilha"},
+    "Paraná":           {"12-19": "Emancipacao do Parana"},
+    "Santa Catarina":   {"08-11": "Dia de Santa Catarina"},
+    "Bahia":            {"07-02": "Independencia da Bahia"},
+    "Pernambuco":       {"03-06": "Revolucao Pernambucana"},
+    "Ceará":            {"03-19": "Sao Jose"},
+    "Goiás":            {"10-24": "Pedra Fundamental de Goiania"},
+    "Minas Gerais":     {"04-21": "Tiradentes (feriado estadual)"},
+    "Maranhão":         {"07-28": "Adesao do Maranhao"},
+    "Pará":             {"08-15": "Adesao do Para"},
+    "Amazonas":         {"09-05": "Elevacao do Amazonas"},
+    "Alagoas":          {"09-16": "Emancipacao de Alagoas"},
+    "Sergipe":          {"07-08": "Emancipacao de Sergipe"},
+    "Piauí":            {"10-19": "Dia do Piaui"},
+    "Tocantins":        {"01-01": "Criacao do Tocantins"},
+    "Rondônia":         {"01-04": "Criacao de Rondonia"},
+    "Acre":             {"06-15": "Aniversario do Acre"},
+    "Amapá":            {"03-13": "Dia de Sao Jose (AP)"},
+    "Roraima":          {"10-05": "Criacao de Roraima"},
+    "Espírito Santo":   {"05-23": "Colonizacao do Espirito Santo"},
+    "Mato Grosso":      {"10-11": "Dia do Evangelico (MT)"},
+    "Mato Grosso do Sul":{"10-11": "Criacao do MS"},
+    "Distrito Federal": {"11-30": "Dia do Evangelico (DF)"},
+    "Paraíba":          {"08-05": "Fundacao da Paraiba"},
+    "Rio Grande do Norte":{"10-03": "Martires de Cunhau e Uruacu"},
+}
+
+def feriado_info(dt_br, estado):
+    """Retorna dict com flag e nome do feriado (nacional e/ou estadual)."""
+    mmdd = dt_br.strftime("%m-%d")
+    nome = FERIADOS_NACIONAIS_2026.get(mmdd)
+    tipo = "nacional" if nome else ""
+    if not nome and estado:
+        nome = FERIADOS_ESTADUAIS_2026.get(estado, {}).get(mmdd)
+        tipo = "estadual" if nome else ""
+    vespera = (dt_br + datetime.timedelta(days=1)).strftime("%m-%d")
+    e_vespera = mmdd and (vespera in FERIADOS_NACIONAIS_2026 or
+                          (estado and vespera in FERIADOS_ESTADUAIS_2026.get(estado, {})))
+    return {"feriado": 1 if nome else 0, "feriado_nome": nome or "",
+            "feriado_tipo": tipo, "vespera_feriado": 1 if e_vespera else 0}
+
+def dia_pagamento_info(dt_br):
+    """Ciclo de salario BR: 5o dia util, 15, fim de mes. Mede a proximidade."""
+    import calendar
+    ano, mes, dia = dt_br.year, dt_br.month, dt_br.day
+    # 5o dia util do mes
+    cnt, d5 = 0, None
+    for d in range(1, 16):
+        dt = datetime.date(ano, mes, d)
+        if dt.weekday() < 5:
+            cnt += 1
+            if cnt == 5:
+                d5 = d
+                break
+    ultimo = calendar.monthrange(ano, mes)[1]
+    return {
+        "dia_mes": dia,
+        "pos_5util": dia - d5 if d5 else 0,      # 0 = dia do salario; 1..3 = recem-pago
+        "quinzena": 1 if 14 <= dia <= 16 else 0,
+        "fim_de_mes": 1 if dia >= ultimo - 2 else 0,
+        "fds": 1 if dt_br.weekday() >= 5 else 0,
+    }
+
+def consultar_ip_api(ip):
+    """mobile/proxy/hosting/isp/org da ip-api.com — cache 24h por IP,
+    orcamento compartilhado (~40/min) pra respeitar o limite gratuito."""
+    if not ip or ":" in ip and ip.startswith("2804") is False and len(ip) > 45:
+        pass  # ipv6 ok, só ignora lixo óbvio
+    ck = f"ipapi:{ip}"
+    try:
+        cached = r.get(ck)
+        if cached:
+            return json.loads(cached)
+    except Exception:
+        pass
+    if not try_consume_budget("ipapi", 40):
+        return None
+    try:
+        j = session.get(
+            f"http://ip-api.com/json/{ip}",
+            params={"fields": "status,mobile,proxy,hosting,isp,org,as"},
+            timeout=4,
+        ).json()
+        if j.get("status") != "success":
+            return None
+        out = {
+            "rede_movel": 1 if j.get("mobile") else 0,
+            "proxy": 1 if j.get("proxy") else 0,
+            "hosting": 1 if j.get("hosting") else 0,
+            "isp": (j.get("isp") or "")[:60],
+            "org": (j.get("org") or "")[:60],
+        }
+        try:
+            r.setex(ck, 24 * 3600, json.dumps(out, ensure_ascii=False))
+        except Exception:
+            pass
+        return out
+    except Exception:
+        return None
+
+ISPS_EMPRESA = ("empresa", "corporate", "corporativo", "embratel", "algar telecom",
+                "v tal", "vtal", "level 3", "lumen", "gtt", "tata comm", "orange business",
+                "fibra empres", "link dedicado", "dedicated")
+
+def tipo_local(ip_info, conexao_html, hora):
+    """casa / trabalho / rua — derivado de ISP + tipo de conexao + horario."""
+    if not ip_info:
+        return "desconhecido"
+    if ip_info.get("rede_movel") or conexao_html == "M":
+        return "rua"
+    isp = ((ip_info.get("isp") or "") + " " + (ip_info.get("org") or "")).lower()
+    if any(k in isp for k in ISPS_EMPRESA) and 8 <= hora <= 19:
+        return "trabalho"
+    return "casa"
+
+
 def enriquecer_e_filar(sheet_payload):
-    """Thread de fundo: busca o clima da cidade do clique e só depois fila
-    a linha. O redirect NUNCA espera isso (assíncrono como o send_meta_events)."""
+    """Thread de fundo: clima + feriado + ISP/rede + tipo de local + salario.
+    O redirect NUNCA espera isso (assíncrono como o send_meta_events)."""
     try:
         geo_raw = sheet_payload.get("geo_data") or ""
         try:
@@ -515,7 +657,19 @@ def enriquecer_e_filar(sheet_payload):
         clima = buscar_clima(geo.get("city", ""), geo.get("state", ""))
         if clima:
             geo["clima"] = clima
-            sheet_payload["geo_data"] = json.dumps(geo, ensure_ascii=False)
+
+        tz = datetime.timezone(datetime.timedelta(hours=-3))
+        agora = datetime.datetime.now(tz)
+        geo["calendario"] = feriado_info(agora.date(), geo.get("state", ""))
+        geo["salario"] = dia_pagamento_info(agora.date())
+
+        ip_info = consultar_ip_api(sheet_payload.get("client_ip_address", ""))
+        if ip_info:
+            geo["rede"] = ip_info
+            geo["local_tipo"] = tipo_local(
+                ip_info, geo.get("conexao", ""), agora.hour)
+
+        sheet_payload["geo_data"] = json.dumps(geo, ensure_ascii=False)
     except Exception:
         pass
     queue_sheet_row(sheet_payload)
@@ -750,4 +904,3 @@ def click(request: Request, full_path: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
-    
