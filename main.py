@@ -556,6 +556,76 @@ FERIADOS_ESTADUAIS_2026 = {
     "Rio Grande do Norte":{"10-03": "Martires de Cunhau e Uruacu"},
 }
 
+
+
+# =============================
+# IBGE — PIB per capita e porte por cidade (base estática, 5.570 municípios)
+# Arquivo ibge_cidades.json no mesmo diretório do main.py.
+# =============================
+
+IBGE_CIDADES = {}
+def _norm_txt(s):
+    import unicodedata as _u, re as _re
+    s = _u.normalize("NFD", s or "")
+    s = "".join(c for c in s if _u.category(c) != "Mn")
+    return _re.sub(r"\s+", " ", s.lower().strip())
+
+_UFS_NOME = {
+    "acre":"ac","alagoas":"al","amapá":"ap","amazonas":"am","bahia":"ba",
+    "ceará":"ce","distrito federal":"df","espírito santo":"es","goiás":"go",
+    "maranhão":"ma","mato grosso":"mt","mato grosso do sul":"ms",
+    "minas gerais":"mg","pará":"pa","paraíba":"pb","paraná":"pr",
+    "pernambuco":"pe","piauí":"pi","rio de janeiro":"rj",
+    "rio grande do norte":"rn","rio grande do sul":"rs","rondônia":"ro",
+    "roraima":"rr","santa catarina":"sc","são paulo":"sp","sergipe":"se",
+    "tocantins":"to",
+}
+
+def _carregar_ibge():
+    global IBGE_CIDADES
+    try:
+        caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ibge_cidades.json")
+        with open(caminho, "r", encoding="utf-8") as f:
+            IBGE_CIDADES = json.load(f)
+        print(f"[IBGE] {len(IBGE_CIDADES)} cidades carregadas")
+    except Exception as e:
+        print(f"[IBGE] base não carregada ({str(e)[:80]}) — campo ibge ficará vazio")
+        IBGE_CIDADES = {}
+
+_carregar_ibge()
+
+_IBGE_UF_MEDIA = {}
+def _ibge_media_uf(uf):
+    """Média do estado (ponderada por população) pra quando a cidade não é município."""
+    if uf in _IBGE_UF_MEDIA:
+        return _IBGE_UF_MEDIA[uf]
+    soma_v, soma_p = 0, 0
+    for k, v in IBGE_CIDADES.items():
+        if k.endswith("|" + uf):
+            soma_v += v["pib_pc"] * v["pop"]
+            soma_p += v["pop"]
+    if not soma_p:
+        _IBGE_UF_MEDIA[uf] = None
+    else:
+        ppc = round(soma_v / soma_p)
+        _IBGE_UF_MEDIA[uf] = {"pib_pc": ppc,
+                              "renda_faixa": "alta" if ppc >= 60000 else ("media" if ppc >= 35000 else "baixa"),
+                              "porte": "estado_media", "pop": 0}
+    return _IBGE_UF_MEDIA[uf]
+
+def ibge_info(city, state):
+    """PIB per capita, faixa de renda e porte da cidade do clique.
+    Cidade não é município (distrito/bairro) → cai pra média estadual."""
+    if not IBGE_CIDADES:
+        return None
+    uf = _UFS_NOME.get(_norm_txt(state), _norm_txt(state)[:2])
+    if city:
+        hit = IBGE_CIDADES.get(f"{_norm_txt(city)}|{uf}")
+        if hit:
+            return hit
+    return _ibge_media_uf(uf)
+
+
 def feriado_info(dt_br, estado):
     """Retorna dict com flag e nome do feriado (nacional e/ou estadual)."""
     mmdd = dt_br.strftime("%m-%d")
@@ -657,6 +727,9 @@ def enriquecer_e_filar(sheet_payload):
         clima = buscar_clima(geo.get("city", ""), geo.get("state", ""))
         if clima:
             geo["clima"] = clima
+        ibge = ibge_info(geo.get("city", ""), geo.get("state", ""))
+        if ibge:
+            geo["ibge"] = ibge
 
         tz = datetime.timezone(datetime.timedelta(hours=-3))
         agora = datetime.datetime.now(tz)
