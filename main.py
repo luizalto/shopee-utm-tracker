@@ -422,6 +422,104 @@ def queue_sheet_row(payload):
     except Exception:
         pass
 
+
+# =============================
+# CLIMA (Open-Meteo, grátis sem chave) — enriquece a linha em background.
+# Cache por cidade no Redis (30min): 60k cliques/dia viram ~200 consultas.
+# Se a API falhar, grava sem clima e segue — nunca atrasa o redirect.
+# =============================
+
+WMO_PT = {
+    0: "ceu limpo", 1: "quase limpo", 2: "parcialmente nublado", 3: "nublado",
+    45: "nevoeiro", 48: "nevoeiro",
+    51: "garoa fraca", 53: "garoa", 55: "garoa forte",
+    61: "chuva fraca", 63: "chuva", 65: "chuva forte",
+    66: "chuva congelante", 67: "chuva congelante",
+    71: "neve", 73: "neve", 75: "neve forte", 77: "neve",
+    80: "pancadas fracas", 81: "pancadas", 82: "pancadas fortes",
+    95: "tempestade", 96: "tempestade com granizo", 99: "tempestade com granizo",
+}
+
+def _clima_cache_key(city, state):
+    return "clima:" + (city or "").lower().strip() + "|" + (state or "").lower().strip()
+
+def buscar_clima(city, state):
+    """Retorna dict de clima ou None. Cache Redis 30min por cidade."""
+    if not city:
+        return None
+    ck = _clima_cache_key(city, state)
+    try:
+        cached = r.get(ck)
+        if cached:
+            return json.loads(cached)
+    except Exception:
+        pass
+    try:
+        # 1) geocoding (cidade -> lat/lon), preferindo o resultado do estado certo
+        g = session.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city, "count": 8, "language": "pt", "format": "json"},
+            timeout=6,
+        ).json()
+        resultados = g.get("results") or []
+        alvo = None
+        for cand in resultados:
+            if cand.get("country_code") != "BR":
+                continue
+            if state and state.lower() in (cand.get("admin1") or "").lower():
+                alvo = cand
+                break
+        if alvo is None:
+            alvo = next((c for c in resultados if c.get("country_code") == "BR"), None)
+        if alvo is None:
+            return None
+        # 2) clima atual
+        w = session.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": alvo["latitude"], "longitude": alvo["longitude"],
+                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,cloud_cover,is_day,weather_code,wind_speed_10m",
+                "timezone": "America/Sao_Paulo",
+            },
+            timeout=6,
+        ).json()
+        c = w.get("current") or {}
+        clima = {
+            "temp": c.get("temperature_2m"),
+            "sensacao": c.get("apparent_temperature"),
+            "chovendo": 1 if (c.get("precipitation") or 0) > 0 else 0,
+            "condicao": WMO_PT.get(c.get("weather_code"), ""),
+            "umidade": c.get("relative_humidity_2m"),
+            "e_dia": c.get("is_day"),
+            "nuvens": c.get("cloud_cover"),
+            "vento_kmh": c.get("wind_speed_10m"),
+        }
+        try:
+            r.setex(ck, 30 * 60, json.dumps(clima, ensure_ascii=False))
+        except Exception:
+            pass
+        return clima
+    except Exception as e:
+        print("Erro clima:", str(e)[:120])
+        return None
+
+def enriquecer_e_filar(sheet_payload):
+    """Thread de fundo: busca o clima da cidade do clique e só depois fila
+    a linha. O redirect NUNCA espera isso (assíncrono como o send_meta_events)."""
+    try:
+        geo_raw = sheet_payload.get("geo_data") or ""
+        try:
+            geo = json.loads(geo_raw)
+        except Exception:
+            geo = {}
+        clima = buscar_clima(geo.get("city", ""), geo.get("state", ""))
+        if clima:
+            geo["clima"] = clima
+            sheet_payload["geo_data"] = json.dumps(geo, ensure_ascii=False)
+    except Exception:
+        pass
+    queue_sheet_row(sheet_payload)
+
 def sheet_flusher_loop():
     """Uma instância por vez (lock no Redis) varre a fila e manda o lote.
     Script NOVO responde {ok, appended}; script ANTIGO cai no fallback
@@ -628,7 +726,7 @@ def click(request: Request, full_path: str):
             "geo_data": request.query_params.get("geo", ""),
             "page_url": request.query_params.get("pageurl", ""),
         }
-        queue_sheet_row(sheet_payload)
+        threading.Thread(target=enriquecer_e_filar, args=(sheet_payload,), daemon=True).start()
 
     # ===== Meta server-side (dedup com o navegador pelo event_id) =====
     events = []
@@ -652,3 +750,4 @@ def click(request: Request, full_path: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+    
