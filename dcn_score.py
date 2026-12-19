@@ -1,19 +1,16 @@
 # dcn_score.py — scoring do modelo campeão (DCN) em produção
-# Dependências: torch (cpu), deepctr-torch, numpy, pandas, sklearn, json, pickle
-# Carrega o modelo uma vez na memória e pontua cliques.
+# Carrega o modelo INTEIRO (torch.load) — sem reconstrução de arquitetura.
 import json
 import pickle
 import numpy as np
 import pandas as pd
 import torch
-from deepctr_torch.inputs import get_feature_names
-from deepctr_torch.models import DCN
 
 class ModeloDCN:
-    """Carrega o DCN treinado e pontua cliques em produção."""
+    """Carrega o DCN completo e pontua cliques em produção."""
 
-    def __init__(self, model_path="dcn_model_final.pth", meta_path="dcn_meta_final.json",
-                 scalers_path="dcn_scalers_final.pkl", fixfeats_path="dcn_fixfeats_final.pkl"):
+    def __init__(self, model_path="dcn_model_completo.pth", meta_path="dcn_meta.json",
+                 scalers_path="dcn_scalers.pkl"):
         # metadados
         with open(meta_path) as f:
             self.meta = json.load(f)
@@ -22,13 +19,10 @@ class ModeloDCN:
         self.encoders = self.meta['encoders']
         with open(scalers_path, "rb") as f:
             self.scalers = pickle.load(f)
-        with open(fixfeats_path, "rb") as f:
-            self.fix_feats = pickle.load(f)
-        self.feature_names = get_feature_names(self.fix_feats)
-        # reconstrói o modelo e carrega os pesos
-        self.model = DCN(self.fix_feats, self.fix_feats, task='binary', device='cpu')
-        self.model.load_state_dict(torch.load(model_path, map_location='cpu'))
+        # carrega o modelo INTEIRO (arquitetura + pesos, sem reconstruir)
+        self.model = torch.load(model_path, map_location='cpu', weights_only=False)
         self.model.eval()
+        self.feature_names = list(self.sparse) + list(self.dense)
 
     def _tier(self, gen):
         return 'iph_topo' if gen>=17 else ('iph_medio' if gen>=15 else ('iph_antigo' if gen>=13 else 'android'))
@@ -46,7 +40,6 @@ class ModeloDCN:
 
     def score(self, clique):
         """Retorna a probabilidade de conversão (0-1) do clique."""
-        # monta o clique no formato esperado
         dev = clique.get('device', 'Outro')
         full = {
             'hora': int(clique.get('hora', 12)),
@@ -69,11 +62,11 @@ class ModeloDCN:
         with torch.no_grad():
             return float(self.model.predict(X, batch_size=1)[0][0])
 
-    def qualificado(self, clique, threshold=0.09):
+    def qualificado(self, clique, threshold=0.065):
         """True se o clique passa do corte de recall escolhido."""
         return self.score(clique) >= threshold
 
 # ===== USO NO TRACKER =====
-# modelo_dcn = ModeloDCN()
-# if modelo_dcn.qualificado(clique, threshold=0.09):  # ~elite
+# modelo_dcn = ModeloDCN("dcn_model_completo.pth", "dcn_meta.json", "dcn_scalers.pkl")
+# if modelo_dcn.qualificado(clique):
 #     disparar_lead_via_capi(clique)
