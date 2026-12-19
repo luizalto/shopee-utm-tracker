@@ -35,6 +35,18 @@ FB_API_VERSION = "v21.0"
 USE_SEQUENCE = os.getenv("USE_SEQUENCE", "true").lower() == "true"
 
 SHEETS_URL = os.getenv("SHEETS_URL", "")
+# Multi-planilha: cadastre SHEETS_URLS="url1,url2,url3" (round-robin por lote).
+# Se só SHEETS_URL estiver setada, usa ela sozinha (compatível com hoje).
+SHEETS_URLS = [u.strip() for u in os.getenv("SHEETS_URLS", "").split(",") if u.strip()]
+if not SHEETS_URLS and SHEETS_URL:
+    SHEETS_URLS = [SHEETS_URL]
+_sheets_rr = {"i": 0}
+def next_sheet_url():
+    if not SHEETS_URLS:
+        return ""
+    u = SHEETS_URLS[_sheets_rr["i"] % len(SHEETS_URLS)]
+    _sheets_rr["i"] += 1
+    return u
 
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
 POOL_MAX_TOTAL = int(os.getenv("POOL_MAX_TOTAL", "100000"))
@@ -594,6 +606,48 @@ def _carregar_ibge():
 
 _carregar_ibge()
 
+# Feriados municipais 2026 (3.837 cidades — inclui aniversários de emancipação)
+FERIADOS_MUN = {}
+def _carregar_feriados_mun():
+    global FERIADOS_MUN
+    try:
+        caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feriados_municipais.json")
+        with open(caminho, "r", encoding="utf-8") as f:
+            FERIADOS_MUN = json.load(f)
+        print(f"[FERIADOS MUN] {len(FERIADOS_MUN)} cidades carregadas")
+    except Exception as e:
+        print(f"[FERIADOS MUN] não carregado ({str(e)[:60]})")
+        FERIADOS_MUN = {}
+
+_carregar_feriados_mun()
+
+# Datas comemorativas (varejo: Dia das Mães, Namorados, Crianças...) e facultativos
+COMEMORATIVAS = {}
+FACULTATIVOS = {}
+def _carregar_datas_extras():
+    global COMEMORATIVAS, FACULTATIVOS
+    for arquivo, destino, nome in [
+        ("datas_comemorativas.json", "comem", "COMEMORATIVAS"),
+        ("feriados_facultativos.json", "facul", "FACULTATIVOS"),
+    ]:
+        try:
+            caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), arquivo)
+            with open(caminho, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+            if destino == "comem":
+                for d in dados:
+                    mmdd = d["data"][3:5] + "-" + d["data"][0:2]
+                    COMEMORATIVAS[mmdd] = d["nome"]
+            else:
+                for d in dados:
+                    mmdd = d["data"][3:5] + "-" + d["data"][0:2]
+                    FACULTATIVOS[mmdd] = d["nome"]
+            print(f"[{nome}] {len(dados)} datas carregadas")
+        except Exception as e:
+            print(f"[{nome}] não carregado ({str(e)[:60]})")
+
+_carregar_datas_extras()
+
 _IBGE_UF_MEDIA = {}
 def _ibge_media_uf(uf):
     """Média do estado (ponderada por população) pra quando a cidade não é município."""
@@ -626,19 +680,30 @@ def ibge_info(city, state):
     return _ibge_media_uf(uf)
 
 
-def feriado_info(dt_br, estado):
-    """Retorna dict com flag e nome do feriado (nacional e/ou estadual)."""
+def feriado_info(dt_br, estado, cidade=""):
+    """Feriado nacional → estadual → municipal (aniversário da cidade)."""
     mmdd = dt_br.strftime("%m-%d")
     nome = FERIADOS_NACIONAIS_2026.get(mmdd)
     tipo = "nacional" if nome else ""
     if not nome and estado:
         nome = FERIADOS_ESTADUAIS_2026.get(estado, {}).get(mmdd)
         tipo = "estadual" if nome else ""
+    if not nome and cidade:
+        uf = _UFS_NOME.get(_norm_txt(estado), _norm_txt(estado)[:2])
+        mun = FERIADOS_MUN.get(f"{_norm_txt(cidade)}|{uf}", {})
+        nome = mun.get(mmdd)
+        tipo = "municipal" if nome else ""
+        aniversario = 1 if nome else 0
+    else:
+        aniversario = 0
     vespera = (dt_br + datetime.timedelta(days=1)).strftime("%m-%d")
     e_vespera = mmdd and (vespera in FERIADOS_NACIONAIS_2026 or
                           (estado and vespera in FERIADOS_ESTADUAIS_2026.get(estado, {})))
     return {"feriado": 1 if nome else 0, "feriado_nome": nome or "",
-            "feriado_tipo": tipo, "vespera_feriado": 1 if e_vespera else 0}
+            "feriado_tipo": tipo, "vespera_feriado": 1 if e_vespera else 0,
+            "aniversario_cidade": aniversario,
+            "comemorativa": COMEMORATIVAS.get(mmdd, ""),
+            "facultativo": 1 if mmdd in FACULTATIVOS else 0}
 
 def dia_pagamento_info(dt_br):
     """Ciclo de salario BR: 5o dia util, 15, fim de mes. Mede a proximidade."""
@@ -733,7 +798,7 @@ def enriquecer_e_filar(sheet_payload):
 
         tz = datetime.timezone(datetime.timedelta(hours=-3))
         agora = datetime.datetime.now(tz)
-        geo["calendario"] = feriado_info(agora.date(), geo.get("state", ""))
+        geo["calendario"] = feriado_info(agora.date(), geo.get("state", ""), geo.get("city", ""))
         geo["salario"] = dia_pagamento_info(agora.date())
 
         ip_info = consultar_ip_api(sheet_payload.get("client_ip_address", ""))
@@ -772,8 +837,9 @@ def sheet_flusher_loop():
                     r.ltrim("sheetq", len(batch_raw), -1)
                     continue
                 enviado = False
+                url_da_vez = next_sheet_url()
                 try:
-                    resp = session.post(SHEETS_URL, json={"rows": rows}, timeout=45)
+                    resp = session.post(url_da_vez, json={"rows": rows}, timeout=45)
                     ack = resp.json()
                     if ack.get("ok") and "appended" in ack:
                         enviado = True
@@ -783,7 +849,7 @@ def sheet_flusher_loop():
                     # script antigo (sem suporte a rows) ou erro: unitário
                     try:
                         for row in rows:
-                            session.post(SHEETS_URL, json=row, timeout=15)
+                            session.post(url_da_vez, json=row, timeout=15)
                         enviado = True
                     except Exception as e:
                         print("Erro planilha (unitario):", str(e)[:150])
