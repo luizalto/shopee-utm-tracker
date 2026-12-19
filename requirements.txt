@@ -1,8 +1,9 @@
-fastapi
-uvicorn
-redis
-requests
-python-dotenv
-python-multipart
-numpy
-scikit-learn
+fastapi==0.115.0
+uvicorn==0.30.0
+redis==5.0.0
+requests==2.31.0
+pandas==2.2.0
+numpy==1.26.0
+scikit-learn==1.5.0
+torch==2.4.0
+deepctr-torch==0.2.9
