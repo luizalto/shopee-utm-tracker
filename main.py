@@ -506,6 +506,7 @@ def buscar_clima(city, state):
             "nuvens": c.get("cloud_cover"),
             "vento_kmh": c.get("wind_speed_10m"),
         }
+        print(f"[CLIMA] {city}/{state} → temp={clima.get('temp')}° | chovendo={clima.get('chovendo')} | {clima.get('condicao')}")
         try:
             r.setex(ck, 30 * 60, json.dumps(clima, ensure_ascii=False))
         except Exception:
@@ -780,8 +781,76 @@ def tipo_local(ip_info, conexao_html, hora):
     return "casa"
 
 
+# ===== MODELO DCN (scoring em produção) =====
+modelo_dcn = None
+try:
+    from dcn_score import ModeloDCN
+    modelo_dcn = ModeloDCN()
+    print("[DCN] modelo carregado em memória")
+except Exception as e:
+    print(f"[DCN] modelo não carregado ({str(e)[:80]}) — scoring desativado")
+
+LEAD_THRESHOLD = 0.065   # ~50% recall
+LEAD_VALUE = 0.70
+
+def disparar_lead_modelo(geo, sheet_payload):
+    """Pontua o clique com o DCN, loga a decisão e dispara Lead via CAPI se qualificado."""
+    if modelo_dcn is None:
+        return False
+    try:
+        ua = geo.get("ua", "")
+        m_ua = re.search(r'iPhone(\d+),\d+', ua or '')
+        clique = {
+            'hora': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).hour,
+            'prod': re.sub(r'[^0-9]', '', (sheet_payload.get("uc_completo") or "")[:20]) or 'NA',
+            'device': geo.get('device', 'Outro'),
+            'iphone_gen': int(m_ua.group(1)) if m_ua else 0,
+            'pl': geo.get('placement', '?'),
+            'renda': (geo.get('ibge') or {}).get('renda_faixa', 'NA'),
+            'porte': (geo.get('ibge') or {}).get('porte', 'NA'),
+            'local_tipo': geo.get('local_tipo', 'NA'),
+            'gpu': geo.get('gpu', 'NA'),
+            'lead_score': geo.get('lead_score', 0),
+            'temp': (geo.get('clima') or {}).get('temp', 25),
+            'cpu_ms': geo.get('cpu_ms', 15),
+            'cvr_prod': geo.get('cvr_prod', 0.085),
+            'momento_q': geo.get('momento_q', 0),
+        }
+        score = modelo_dcn.score(clique)
+        qualificado = score >= LEAD_THRESHOLD
+        # salva a predição na geo_data da planilha
+        geo['dcn_score'] = round(score, 4)
+        geo['dcn_qualificado'] = 1 if qualificado else 0
+        geo['dcn_threshold'] = LEAD_THRESHOLD
+        print(f"[DCN] score={score:.3f} | th={LEAD_THRESHOLD} | qualificado={qualificado} | prod={clique.get('prod')} | hora={clique.get('hora')}")
+        if qualificado:
+            ts = int(time.time())
+            uid = sheet_payload.get("external_id", "")
+            utm = sheet_payload.get("uc_completo", "")
+            evento = {
+                "event_name": "Lead",
+                "event_time": ts,
+                "event_id": f"lead_{utm}_{ts}",
+                "action_source": "website",
+                "user_data": {
+                    "external_id": sha256(uid.lower().strip()),
+                    "fbc": sheet_payload.get("fbc", ""),
+                    "fbp": sheet_payload.get("fbp", ""),
+                    "client_ip_address": sheet_payload.get("client_ip_address", ""),
+                    "client_user_agent": sheet_payload.get("client_user_agent", ""),
+                },
+                "custom_data": {"value": LEAD_VALUE, "currency": "BRL"},
+            }
+            threading.Thread(target=send_meta_events, args=([evento], FB_PIXEL_ID), daemon=True).start()
+            print(f"[DCN-LEAD] disparado via CAPI | value={LEAD_VALUE} | prod={clique.get('prod')}")
+            return True
+        return False
+    except Exception as e:
+        print(f"[DCN] erro no scoring: {str(e)[:100]}")
+        return False
+
 def enriquecer_e_filar(sheet_payload):
-    """Thread de fundo: clima + feriado + ISP/rede + tipo de local + salario.
+    """Thread de fundo: clima + feriado + ISP/rede + tipo de local + salario + DCN.
     O redirect NUNCA espera isso (assíncrono como o send_meta_events)."""
     try:
         geo_raw = sheet_payload.get("geo_data") or ""
@@ -807,7 +876,11 @@ def enriquecer_e_filar(sheet_payload):
             geo["local_tipo"] = tipo_local(
                 ip_info, geo.get("conexao", ""), agora.hour)
 
+        # DCN: pontua, salva a predição na geo_data e dispara Lead se qualificado
+        disparar_lead_modelo(geo, sheet_payload)
+
         sheet_payload["geo_data"] = json.dumps(geo, ensure_ascii=False)
+        print(f"[ENRICH] {geo.get('city','')}/{geo.get('state','')} | clima={geo.get('clima',{}).get('temp','?')}° | local={geo.get('local_tipo','?')} | dcn={geo.get('dcn_score','-')}")
     except Exception:
         pass
     queue_sheet_row(sheet_payload)
