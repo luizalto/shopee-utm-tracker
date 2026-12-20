@@ -790,8 +790,24 @@ try:
 except Exception as e:
     print(f"[DCN] modelo não carregado ({str(e)[:80]}) — scoring desativado")
 
-LEAD_THRESHOLD = 0.065   # ~50% recall
-LEAD_VALUE = 0.70
+LEAD_THRESHOLD = 0.065   # mantido: altera somente a régua de valor, não o volume
+LEAD_VALUE_BASE = float(os.getenv("LEAD_VALUE_BASE", "0.70"))
+LEAD_SCORE_REFERENCE = float(os.getenv("LEAD_SCORE_REFERENCE", "0.09"))
+LEAD_VALUE_MIN = float(os.getenv("LEAD_VALUE_MIN", "0.10"))
+LEAD_VALUE_MAX = float(os.getenv("LEAD_VALUE_MAX", "1.50"))
+
+def calcular_valor_lead(score):
+    """Converte o score em valor relativo do Lead previsto, sem usar comissões."""
+    try:
+        score = float(score)
+    except (TypeError, ValueError):
+        score = 0.0
+    if not score >= 0:  # também trata NaN
+        score = 0.0
+    referencia = max(LEAD_SCORE_REFERENCE, 1e-6)
+    valor = LEAD_VALUE_BASE * (score / referencia)
+    valor = max(LEAD_VALUE_MIN, min(LEAD_VALUE_MAX, valor))
+    return round(valor, 2)
 
 def disparar_lead_modelo(geo, sheet_payload):
     """Pontua o clique com o DCN, loga a decisão e dispara Lead via CAPI se qualificado."""
@@ -832,11 +848,13 @@ def disparar_lead_modelo(geo, sheet_payload):
         }
         score = modelo_dcn.score(clique)
         qualificado = score >= LEAD_THRESHOLD
-        # salva a predição na geo_data da planilha
+        lead_value = calcular_valor_lead(score) if qualificado else 0.0
+        # salva a predição e o valor enviado na geo_data da planilha
         geo['dcn_score'] = round(score, 4)
         geo['dcn_qualificado'] = 1 if qualificado else 0
         geo['dcn_threshold'] = LEAD_THRESHOLD
-        print(f"[DCN] score={score:.3f} | th={LEAD_THRESHOLD} | qualificado={qualificado} | prod={clique.get('prod')} | hora={clique.get('hora')}")
+        geo['dcn_lead_value'] = lead_value
+        print(f"[DCN] score={score:.3f} | th={LEAD_THRESHOLD} | qualificado={qualificado} | value={lead_value:.2f} | prod={clique.get('prod')} | hora={clique.get('hora')}")
         if qualificado:
             ts = int(time.time())
             uid = sheet_payload.get("external_id", "")
@@ -853,10 +871,10 @@ def disparar_lead_modelo(geo, sheet_payload):
                     "client_ip_address": sheet_payload.get("client_ip_address", ""),
                     "client_user_agent": sheet_payload.get("client_user_agent", ""),
                 },
-                "custom_data": {"value": LEAD_VALUE, "currency": "BRL"},
+                "custom_data": {"value": lead_value, "currency": "BRL"},
             }
             threading.Thread(target=send_meta_events, args=([evento], FB_PIXEL_ID), daemon=True).start()
-            print(f"[DCN-LEAD] disparado via CAPI | value={LEAD_VALUE} | prod={clique.get('prod')}")
+            print(f"[DCN-LEAD] disparado via CAPI | score={score:.4f} | value={lead_value:.2f} | prod={clique.get('prod')}")
             return True
         return False
     except Exception as e:
