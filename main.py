@@ -800,12 +800,26 @@ def disparar_lead_modelo(geo, sheet_payload):
     try:
         ua = geo.get("ua", "")
         m_ua = re.search(r'iPhone(\d+),\d+', ua or '')
+        uc_full = sheet_payload.get("uc_completo") or ""
+        # prod: MESMA regex do treino (model_train.engineer) — N200U5788 -> 5788
+        m_prod = re.search(r'^N\d+[A-Z](\d+)', uc_full)
+        # pl: MESMA fonte do treino — param pl= do pageurl (Instagram_Reels...);
+        # pode vir encodado (pl%3D) dentro do dest=
+        page_url = sheet_payload.get("page_url") or ""
+        m_pl = re.search(r'(?:%26|&)pl(?:%3D|=)([^&%]+)', page_url)
+        # momento_q: cliques desse produto na última 1h (dlog = timestamps por UTM)
+        try:
+            agora_ts = time.time()
+            stamps = r.lrange(dlog_key(utm_prefix(uc_full)), 0, -1)
+            momento = float(sum(1 for t in stamps if agora_ts - float(t) <= 3600))
+        except Exception:
+            momento = 0.0
         clique = {
             'hora': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).hour,
-            'prod': re.sub(r'[^0-9]', '', (sheet_payload.get("uc_completo") or "")[:20]) or 'NA',
+            'prod': m_prod.group(1) if m_prod else 'NA',
             'device': geo.get('device', 'Outro'),
             'iphone_gen': int(m_ua.group(1)) if m_ua else 0,
-            'pl': geo.get('placement', '?'),
+            'pl': m_pl.group(1) if m_pl else geo.get('placement', '?'),
             'renda': (geo.get('ibge') or {}).get('renda_faixa', 'NA'),
             'porte': (geo.get('ibge') or {}).get('porte', 'NA'),
             'local_tipo': geo.get('local_tipo', 'NA'),
@@ -814,7 +828,7 @@ def disparar_lead_modelo(geo, sheet_payload):
             'temp': (geo.get('clima') or {}).get('temp', 25),
             'cpu_ms': geo.get('cpu_ms', 15),
             'cvr_prod': geo.get('cvr_prod', 0.085),
-            'momento_q': geo.get('momento_q', 0),
+            'momento_q': momento,
         }
         score = modelo_dcn.score(clique)
         qualificado = score >= LEAD_THRESHOLD
