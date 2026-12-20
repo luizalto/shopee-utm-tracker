@@ -19,10 +19,53 @@ except ModuleNotFoundError:
             pass
 # -------------------------------------
 
+# --- stub de tensorflow: o deepctr_torch importa tensorflow só para os
+# callbacks de treino (fit). No predict essas classes nunca são usadas.
+# Sem este stub, o torch.load importa o tensorflow de verdade: +300-400MB
+# de RAM somados ao torch — estoura a instância de 512MB do Render (OOM).
+def _stub_tensorflow():
+    import types
+    if 'tensorflow' in sys.modules:
+        return
+    callbacks = types.ModuleType('tensorflow.python.keras.callbacks')
+
+    class _CB:
+        def __init__(self, *a, **k):
+            pass
+
+        def __init_subclass__(cls, **k):
+            pass
+
+    class CallbackList(_CB):
+        pass
+
+    class EarlyStopping(_CB):
+        pass
+
+    class History(_CB):
+        pass
+
+    class ModelCheckpoint(_CB):
+        pass
+
+    callbacks.CallbackList = CallbackList
+    callbacks.EarlyStopping = EarlyStopping
+    callbacks.History = History
+    callbacks.ModelCheckpoint = ModelCheckpoint
+    sys.modules['tensorflow'] = types.ModuleType('tensorflow')
+    sys.modules['tensorflow.python'] = types.ModuleType('tensorflow.python')
+    sys.modules['tensorflow.python.keras'] = types.ModuleType('tensorflow.python.keras')
+    sys.modules['tensorflow.python.keras.callbacks'] = callbacks
+
+_stub_tensorflow()
+# -------------------------------------
+
 import json
 import os
 import numpy as np
 import torch
+
+torch.set_num_threads(1)  # instância pequena: evita thrash de CPU e RAM extra
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 
