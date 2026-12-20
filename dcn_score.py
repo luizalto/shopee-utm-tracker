@@ -99,6 +99,12 @@ class ModeloDCN:
             with open(_caminho("dcn_scalers.pkl"), "rb") as f:
                 self.scalers = pickle.load(f)
             self._scalers_json = False
+        # tabela de CVR por produto (feature cvr_prod); opcional
+        self.cvr_tab = {}
+        p_cvr = _caminho("dcn_cvr.json")
+        if os.path.exists(p_cvr):
+            with open(p_cvr) as f:
+                self.cvr_tab = json.load(f)
         # carrega o modelo INTEIRO (arquitetura + pesos, sem reconstruir)
         self.model = torch.load(_caminho(model_path), map_location='cpu',
                                 weights_only=False)
@@ -144,6 +150,9 @@ class ModeloDCN:
             'cvr_prod': float(clique.get('cvr_prod', 0.085)),
             'momento_q': float(clique.get('momento_q', 0)),
         }
+        # cvr_prod real por produto (o tracker manda constante; a tabela tem o valor do treino)
+        if self.cvr_tab:
+            full['cvr_prod'] = float(self.cvr_tab.get(str(full['prod']), full['cvr_prod']))
         enc = self._encode(full)
         X = {c: np.array([enc[c]]) for c in self.feature_names}
         with torch.no_grad():
