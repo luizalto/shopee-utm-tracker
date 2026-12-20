@@ -4,6 +4,7 @@ import time
 import json
 import random
 import hashlib
+import ipaddress
 import threading
 import datetime
 
@@ -115,6 +116,54 @@ BASE_INTERVAL = 60.0 / max(1, RATE_LIMIT_PER_MIN)
 
 def sha256(s):
     return hashlib.sha256(s.encode()).hexdigest()
+
+
+def ip_publico_valido(valor):
+    """Retorna um IP público válido ou None; normaliza IPv4 mapeado em IPv6."""
+    try:
+        valor = str(valor or "").strip().strip("[]").split("%")[0]
+        ip = ipaddress.ip_address(valor)
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip if ip.is_global else None
+    except ValueError:
+        return None
+
+
+def geo_ip_do_navegador(geo_raw):
+    try:
+        geo = json.loads(geo_raw or "{}")
+        return geo.get("ip", "") if isinstance(geo, dict) else ""
+    except (json.JSONDecodeError, TypeError):
+        return ""
+
+
+def escolher_ip_cliente(request, geo_raw=""):
+    """Prefere IPv6 público; mantém IPv4 como fallback para todos os eventos."""
+    candidatos = []
+    for header in ("x-forwarded-for", "x-real-ip"):
+        bruto = request.headers.get(header, "") or ""
+        candidatos.extend(parte.strip() for parte in bruto.split(","))
+    if request.client:
+        candidatos.append(request.client.host)
+    candidatos.append(geo_ip_do_navegador(geo_raw))
+
+    ips = []
+    vistos = set()
+    for candidato in candidatos:
+        ip = ip_publico_valido(candidato)
+        if ip is not None and str(ip) not in vistos:
+            ips.append(ip)
+            vistos.add(str(ip))
+    for ip in ips:
+        if ip.version == 6:
+            return str(ip)
+    return str(ips[0]) if ips else ""
+
+
+def versao_ip(valor):
+    ip = ip_publico_valido(valor)
+    return ip.version if ip is not None else 0
 
 def gen_fbp(ts):
     return f"fb.1.{ts}.{random.randint(10**15, 10**16 - 1)}"
@@ -890,6 +939,7 @@ def enriquecer_e_filar(sheet_payload):
             geo = json.loads(geo_raw)
         except Exception:
             geo = {}
+        geo["client_ip_version"] = versao_ip(sheet_payload.get("client_ip_address", ""))
         clima = buscar_clima(geo.get("city", ""), geo.get("state", ""))
         if clima:
             geo["clima"] = clima
@@ -912,7 +962,7 @@ def enriquecer_e_filar(sheet_payload):
         disparar_lead_modelo(geo, sheet_payload)
 
         sheet_payload["geo_data"] = json.dumps(geo, ensure_ascii=False)
-        print(f"[ENRICH] {geo.get('city','')}/{geo.get('state','')} | clima={geo.get('clima',{}).get('temp','?')}° | local={geo.get('local_tipo','?')} | dcn={geo.get('dcn_score','-')}")
+        print(f"[ENRICH] {geo.get('city','')}/{geo.get('state','')} | clima={geo.get('clima',{}).get('temp','?')}° | local={geo.get('local_tipo','?')} | ipv={geo.get('client_ip_version',0)} | dcn={geo.get('dcn_score','-')}")
     except Exception:
         pass
     queue_sheet_row(sheet_payload)
@@ -983,7 +1033,8 @@ def click(request: Request, full_path: str):
 
     ts = int(time.time())
     cookie = request.headers.get("cookie")
-    ip = request.client.host
+    geo_raw = request.query_params.get("geo", "")
+    ip = escolher_ip_cliente(request, geo_raw)
     ua = request.headers.get("user-agent", "")
     fbclid = request.query_params.get("fbclid")
 
@@ -1121,7 +1172,7 @@ def click(request: Request, full_path: str):
             "client_ip_address": ip,
             "client_user_agent": ua,
             "uc_completo": utm,
-            "geo_data": request.query_params.get("geo", ""),
+            "geo_data": geo_raw,
             "page_url": request.query_params.get("pageurl", ""),
         }
         threading.Thread(target=enriquecer_e_filar, args=(sheet_payload,), daemon=True).start()
