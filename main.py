@@ -839,7 +839,7 @@ try:
 except Exception as e:
     print(f"[DCN] modelo não carregado ({str(e)[:80]}) — scoring desativado")
 
-LEAD_THRESHOLD = 0.065   # mantido: altera somente a régua de valor, não o volume
+LEAD_THRESHOLD = 0.10   # mantido: altera somente a régua de valor, não o volume
 LEAD_VALUE_BASE = float(os.getenv("LEAD_VALUE_BASE", "0.70"))
 LEAD_SCORE_REFERENCE = float(os.getenv("LEAD_SCORE_REFERENCE", "0.09"))
 LEAD_VALUE_MIN = float(os.getenv("LEAD_VALUE_MIN", "0.10"))
